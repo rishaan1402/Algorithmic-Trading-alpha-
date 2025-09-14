@@ -1,0 +1,2 @@
+entry_date,exit_date,signal_type,options_strategy,strike_price,expiration_days,position_size,entry_premium,exit_premium,pnl,pnl_pct,exit_reason
+2025-07-28 14:00:00,2025-07-30 14:00:00,long,long_call,210.32759521484374,45,10,6.5784117666985304,6.276500122345484,-3.0191164435304607,-0.045894306264225346,stop_loss
