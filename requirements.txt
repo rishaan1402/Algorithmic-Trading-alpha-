@@ -20,6 +20,8 @@ zipline-reloaded>=2.2.0
 requests>=2.28.0
 websocket-client>=1.4.0
 urllib3>=1.26.0
+kiteconnect>=5.0.0
+streamlit>=1.41.0
 
 # Configuration & Utilities
 python-dotenv>=0.19.0

@@ -5,6 +5,8 @@ Modify these parameters to customize the strategy behavior
 without changing the main implementation code.
 """
 
+import os
+
 # Strategy Parameters
 STRATEGY_CONFIG = {
     # Rolling window size for channel calculation
@@ -39,8 +41,17 @@ DATA_CONFIG = {
     # Maximum data points to load (to prevent memory issues)
     'max_data_points': 5000,
     
-    # Data sources (currently only yfinance supported)
+    # Data sources (yfinance or kite)
     'data_source': 'yfinance'
+}
+
+# Kite Connect Configuration (read from environment)
+KITE_CONFIG = {
+    'api_key': os.getenv('KITE_API_KEY', ''),
+    'api_secret': os.getenv('KITE_API_SECRET', ''),
+    'redirect_url': os.getenv('KITE_REDIRECT_URL', ''),
+    'access_token': os.getenv('KITE_ACCESS_TOKEN', ''),
+    'exchange': os.getenv('KITE_EXCHANGE', 'NSE'),
 }
 
 # Backtesting Configuration
@@ -183,6 +194,10 @@ def get_strategy_config():
 def get_data_config():
     """Get the data loading configuration"""
     return DATA_CONFIG.copy()
+
+def get_kite_config():
+    """Get Kite Connect configuration from environment"""
+    return KITE_CONFIG.copy()
 
 def get_backtest_config():
     """Get the backtesting configuration"""

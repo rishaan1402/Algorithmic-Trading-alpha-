@@ -33,7 +33,8 @@ class MultiTimeframeStrategy:
                  take_profit=0.10,      # 10% profit target
                  stop_loss=0.08,        # 8% stop loss
                  min_timeframe_confirmations=2,  # Minimum timeframes that must align
-                 capital_allocation=1.0):
+                 capital_allocation=1.0,
+                 initial_capital=10000.0):
         """
         Initialize multi-timeframe strategy parameters
         
@@ -43,12 +44,14 @@ class MultiTimeframeStrategy:
             stop_loss (float): Stop loss percentage (default: 0.08 = 8%)
             min_timeframe_confirmations (int): Minimum timeframes that must align for trade (default: 2)
             capital_allocation (float): Capital allocation per trade (default: 1.0 = 100%)
+            initial_capital (float): Starting capital for the backtest
         """
         self.threshold_distance = threshold_distance
         self.take_profit = take_profit
         self.stop_loss = stop_loss
         self.min_timeframe_confirmations = min_timeframe_confirmations
         self.capital_allocation = capital_allocation
+        self.initial_capital = initial_capital
         
         # Strategy state
         self.trades = []
@@ -433,7 +436,8 @@ class MultiTimeframeStrategy:
         
         # Track portfolio value
         portfolio_values = []
-        initial_capital = 10000
+        portfolio_dates = []
+        initial_capital = self.initial_capital
         current_capital = initial_capital
         
         print(f"Running backtest on {len(main_data)} 15-minute data points...")
@@ -487,6 +491,7 @@ class MultiTimeframeStrategy:
             
             # Record portfolio value
             portfolio_values.append(current_capital)
+            portfolio_dates.append(current_date)
         
         # Close any remaining position at the end
         if self.current_position:
@@ -499,6 +504,7 @@ class MultiTimeframeStrategy:
         
         # Calculate performance metrics
         results = self.calculate_performance_metrics(portfolio_values, initial_capital)
+        results['portfolio_dates'] = portfolio_dates
         
         print(f"Multi-timeframe backtest completed. Total trades: {len(self.trades)}")
         return results

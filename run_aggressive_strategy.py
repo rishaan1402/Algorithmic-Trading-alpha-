@@ -41,6 +41,8 @@ def main():
                        help='SINGLE confirmation required (default: 1)')
     parser.add_argument('--max-risk', type=float, default=0.15, 
                        help='HIGH risk per trade (default: 15%)')
+    parser.add_argument('--capital', type=float, default=10000.0,
+                       help='Starting capital (default: 10,000)')
     parser.add_argument('--output', type=str, 
                        help='Output filename for trades CSV')
     parser.add_argument('--no-plot', action='store_true', 
@@ -81,6 +83,7 @@ def main():
     print(f"   Stop Loss: {args.stop_loss:.1%} (TIGHT CONTROL)")
     print(f"   Confirmations: {args.confirmations} (FAST EXECUTION)")
     print(f"   Max Risk per Trade: {args.max_risk:.1%} (HIGH LEVERAGE)")
+    print(f"   Starting Capital: {args.capital:,.0f}")
     print(f"   Max Concurrent Positions: 8 (MAXIMUM ACTIVITY)")
     print("-" * 80)
     
@@ -103,7 +106,8 @@ def main():
             stop_loss=args.stop_loss,
             confirmations=args.confirmations,
             options_strategy='ultra_aggressive',
-            max_options_risk=args.max_risk
+            max_options_risk=args.max_risk,
+            initial_capital=args.capital
         )
         
         # Load multi-timeframe data

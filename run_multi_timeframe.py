@@ -47,6 +47,8 @@ Examples:
                        help='Stop loss percentage (default: 0.08 = 8%)')
     parser.add_argument('--confirmations', type=int, default=2,
                        help='Minimum timeframe confirmations required (default: 2)')
+    parser.add_argument('--capital', type=float, default=10000.0,
+                       help='Starting capital for the backtest (default: 10,000)')
     parser.add_argument('--output', '-o', default=None,
                        help='Output filename for trades CSV')
     parser.add_argument('--no-plot', action='store_true',
@@ -77,7 +79,8 @@ def main():
             threshold_distance=args.threshold,
             take_profit=args.take_profit,
             stop_loss=args.stop_loss,
-            min_timeframe_confirmations=args.confirmations
+            min_timeframe_confirmations=args.confirmations,
+            initial_capital=args.capital
         )
         
         # Run multi-timeframe backtest

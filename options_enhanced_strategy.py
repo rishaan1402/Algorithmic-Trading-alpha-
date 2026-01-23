@@ -8,7 +8,9 @@ to provide superior capital efficiency, risk management, and profit potential.
 
 import pandas as pd
 import numpy as np
-import yfinance as yf
+from typing import Optional
+
+from data_providers import BaseDataProvider, YahooDataProvider, KiteDataProvider, KiteInstrumentConfig
 from datetime import datetime, timedelta
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
@@ -29,7 +31,11 @@ class OptionsEnhancedStrategy:
     """
     
     def __init__(self, ticker, threshold=0.02, take_profit=0.10, stop_loss=0.08, 
-                 confirmations=2, options_strategy='long_options', max_options_risk=0.02):
+                 confirmations=2, options_strategy='long_options', max_options_risk=0.02,
+                 initial_capital=10000.0, data_provider: Optional[BaseDataProvider] = None,
+                 data_source: str = "yfinance", kite_client=None,
+                 kite_instrument_config: Optional[KiteInstrumentConfig] = None,
+                 options_provider=None):
         """
         Initialize the Options-Enhanced Multi-Timeframe Strategy.
         
@@ -49,14 +55,29 @@ class OptionsEnhancedStrategy:
         self.confirmations = confirmations
         self.options_strategy = options_strategy
         self.max_options_risk = max_options_risk
+        self.data_source = data_source
         
         # Validate max_options_risk (reduced from 20% to 8% for conservative trading)
         if self.max_options_risk < 0 or self.max_options_risk > 0.08:
             raise ValueError("Max options risk must be between 0 and 8%")
         
+        # Data provider configuration
+        if data_provider:
+            self.data_provider = data_provider
+        elif data_source.lower() == "kite":
+            if kite_client is None:
+                raise ValueError("kite_client is required when data_source='kite'.")
+            self.data_provider = KiteDataProvider(kite_client, kite_instrument_config)
+        else:
+            self.data_provider = YahooDataProvider()
+        
+        # Options provider for real option prices (optional)
+        self.options_provider = options_provider
+
         # Multi-timeframe configuration
+        # Note: Kite API has a 2000-day limit, so 1D is set to ~5 years (1825 days) to be safe
         self.timeframes = {
-            '1D': {'period': '2y', 'interval': '1d', 'window': 60},
+            '1D': {'period': '1825d', 'interval': '1d', 'window': 60},  # ~5 years, within Kite's 2000-day limit
             '4H': {'period': '6mo', 'interval': '4h', 'window': 45},
             '1H': {'period': '3mo', 'interval': '1h', 'window': 40},
             '15M': {'period': '1mo', 'interval': '15m', 'window': 30}
@@ -72,7 +93,7 @@ class OptionsEnhancedStrategy:
         
         # Performance tracking
         self.trades = []
-        self.initial_capital = 10000.0  # Starting capital
+        self.initial_capital = initial_capital
         self.portfolio_value = self.initial_capital
         self.portfolio_history = []
         
@@ -117,10 +138,11 @@ class OptionsEnhancedStrategy:
         for tf_name, config in self.timeframes.items():
             print(f"  Loading {tf_name} data...")
             try:
-                data = yf.download(ticker, 
-                                 period=config['period'], 
-                                 interval=config['interval'],
-                                 progress=False)
+                data = self.data_provider.get_ohlcv(
+                    ticker,
+                    period=config['period'],
+                    interval=config['interval'],
+                )
                 
                 if len(data) > 0:
                     self.timeframe_data[tf_name] = data
@@ -165,7 +187,10 @@ class OptionsEnhancedStrategy:
         
     def fit_timeframe_channels(self, tf_name):
         """
-        Fit parallel channels for a specific timeframe using unified time units
+        Fit regression channels for a specific timeframe.
+        
+        Uses a rolling window approach with linear regression on recent closing prices.
+        The channel is calculated from recent data and stored as static upper/lower levels.
         
         Args:
             tf_name (str): Timeframe name
@@ -182,48 +207,76 @@ class OptionsEnhancedStrategy:
             return False
             
         try:
-            # Find local extrema
-            highs = self._find_local_extrema(data, 'High', 'max', window=8)
-            lows = self._find_local_extrema(data, 'Low', 'min', window=8)
+            # Use a rolling window based on timeframe
+            # Shorter windows for shorter timeframes
+            window_sizes = {
+                '1D': 50,   # ~50 days
+                '4H': 60,   # ~10 days of 4H bars
+                '1H': 100,  # ~4 days of 1H bars
+                '15M': 100  # ~1.5 days of 15M bars
+            }
+            window = min(window_sizes.get(tf_name, 50), len(data) - 1)
             
-            if len(highs) < 2 or len(lows) < 2:
-                return False
-                
-            # Use unified time units (hours) for all timeframes
-            start_date = data.index[0]
-            # Convert to timezone-naive for consistent calculation
-            if start_date.tz is not None:
-                start_date = start_date.tz_localize(None)
-            if highs.index.tz is not None:
-                highs.index = highs.index.tz_localize(None)
-            if lows.index.tz is not None:
-                lows.index = lows.index.tz_localize(None)
-                
-            time_units = (highs.index - start_date).total_seconds() / 3600
-            time_units = time_units.values.reshape(-1, 1)
-            low_time_units = (lows.index - start_date).total_seconds() / 3600
-            low_time_units = low_time_units.values.reshape(-1, 1)
+            # Get recent data for channel calculation
+            recent_data = data.tail(window)
             
-            # Fit regression lines
-            high_reg = LinearRegression()
-            low_reg = LinearRegression()
+            # Calculate high/low channels from recent price action
+            recent_highs = recent_data['High'].values
+            recent_lows = recent_data['Low'].values
+            recent_closes = recent_data['Close'].values
             
-            high_reg.fit(time_units, highs.values)
-            low_reg.fit(low_time_units, lows.values)
+            # Method 1: Use percentile-based channels (robust to outliers)
+            upper_channel = np.percentile(recent_highs, 95)  # 95th percentile of highs
+            lower_channel = np.percentile(recent_lows, 5)    # 5th percentile of lows
             
-            # Store channel parameters
+            # Method 2: Also calculate regression-based mid-line for trend
+            n = len(recent_closes)
+            x = np.arange(n).reshape(-1, 1)
+            reg = LinearRegression()
+            reg.fit(x, recent_closes)
+            
+            # Get the current regression value (at the end of the data)
+            regression_mid = reg.predict([[n-1]])[0]
+            
+            # Calculate ATR-like volatility measure
+            true_ranges = []
+            for i in range(1, len(recent_data)):
+                high = recent_data['High'].iloc[i]
+                low = recent_data['Low'].iloc[i]
+                prev_close = recent_data['Close'].iloc[i-1]
+                tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
+                true_ranges.append(tr)
+            
+            atr = np.mean(true_ranges) if true_ranges else (upper_channel - lower_channel) / 4
+            
+            # Adjust channels based on ATR (account for volatility)
+            # Use 2x ATR bands around the regression mid-line
+            atr_upper = regression_mid + 2.0 * atr
+            atr_lower = regression_mid - 2.0 * atr
+            
+            # Use the tighter of percentile or ATR-based channels
+            final_upper = min(upper_channel, atr_upper)
+            final_lower = max(lower_channel, atr_lower)
+            
+            # Ensure channels make sense (upper > lower)
+            if final_upper <= final_lower:
+                final_upper = regression_mid + atr
+                final_lower = regression_mid - atr
+            
+            # Store as static channel levels (no slope needed)
             self.timeframe_channels[tf_name] = {
-                'upper_slope': high_reg.coef_[0],
-                'upper_intercept': high_reg.intercept_,
-                'lower_slope': low_reg.coef_[0],
-                'lower_intercept': low_reg.intercept_,
-                'start_date': start_date
+                'upper': final_upper,
+                'lower': final_lower,
+                'mid': regression_mid,
+                'atr': atr,
+                'trend_slope': reg.coef_[0],
+                'window': window
             }
             
             return True
             
         except Exception as e:
-            print(f"Error fitting channels for {tf_name}: {e}")
+            print(f"Error fitting regression channels for {tf_name}: {e}")
             return False
     
     def _find_local_extrema(self, data, column, extrema_type, window=10):
@@ -606,68 +659,53 @@ class OptionsEnhancedStrategy:
     def calculate_all_timeframe_channels(self):
         """
         Calculate parallel channels for all loaded timeframes
+        
+        Returns:
+            bool: True if at least one timeframe has channels calculated, False otherwise
         """
         print("Calculating parallel channels for all timeframes...")
         
+        channels_calculated = 0
         for tf_name in self.timeframes.keys():
             if tf_name in self.timeframe_data:
                 print(f"  Calculating {tf_name} channels...")
                 if self.fit_timeframe_channels(tf_name):
                     print(f"    {tf_name} channels calculated successfully")
+                    channels_calculated += 1
                 else:
                     print(f"    Failed to calculate {tf_name} channels")
         
         print(f"Successfully calculated channels for {len(self.timeframe_channels)} timeframes")
+        
+        # Return True if we have at least 2 timeframes with channels (for multi-timeframe confirmation)
+        return len(self.timeframe_channels) >= 2
     
     def get_timeframe_channel_levels(self, tf_name, current_date):
         """
-        Get channel levels for a specific timeframe at a given date
+        Get channel levels for a specific timeframe.
+        
+        Returns static channel levels calculated from recent price action.
+        No time-based extrapolation - channels are recalculated each iteration.
         
         Args:
             tf_name (str): Timeframe name
-            current_date (datetime): Current date/time
+            current_date (datetime): Current date/time (not used, kept for API compatibility)
             
         Returns:
-            tuple: (upper_level, lower_level) or None
+            dict: {'upper': upper_level, 'lower': lower_level} or None
         """
         if tf_name not in self.timeframe_channels:
             return None
             
-        data = self.timeframe_data[tf_name]
         channels = self.timeframe_channels[tf_name]
         
-        # Convert to timezone-naive for consistent calculation
-        if current_date.tz is not None:
-            current_date = current_date.tz_localize(None)
-        if data.index.tz is not None:
-            data.index = data.index.tz_localize(None)
-        
-        # Find the closest data point to current_date
-        try:
-            current_idx = data.index.get_loc(current_date)
-        except KeyError:
-            # Find closest index
-            time_diff = abs(data.index - current_date)
-            current_idx = time_diff.argmin()
-        
-        # Calculate time since start
-        start_date = channels['start_date']
-        # Ensure start_date is timezone-naive
-        if start_date.tz is not None:
-            start_date = start_date.tz_localize(None)
-            
-        time_since_start = (data.index[current_idx] - start_date).total_seconds() / 3600
-        
-        # Calculate channel levels
-        upper_slope = channels['upper_slope']
-        upper_intercept = channels['upper_intercept']
-        lower_slope = channels['lower_slope']
-        lower_intercept = channels['lower_intercept']
-        
-        upper_level = upper_slope * time_since_start + upper_intercept
-        lower_level = lower_slope * time_since_start + lower_intercept
-        
-        return {'upper': upper_level, 'lower': lower_level}
+        # Return static channel levels (already calculated from recent data)
+        return {
+            'upper': channels['upper'],
+            'lower': channels['lower'],
+            'mid': channels.get('mid'),
+            'atr': channels.get('atr')
+        }
     
     def analyze_options_entry(self, current_price, channel_levels, tf_name, current_date):
         """
@@ -682,51 +720,52 @@ class OptionsEnhancedStrategy:
         distance_to_upper = abs(current_price - upper) / upper
         distance_to_lower = abs(current_price - lower) / lower
         
-        # Conservative thresholds - trade less frequently
-        conservative_threshold = self.threshold * 1.2  # 120% of original threshold
+        # Use same threshold as multi-timeframe check for consistency
+        conservative_threshold = self.threshold * 1.0  # Match multi-timeframe threshold
         
         if distance_to_lower <= conservative_threshold:
             signal = 'long'
-            # More conservative strategy selection
+            # Strategy selection based on proximity
             if distance_to_lower <= conservative_threshold * 0.5:
                 strategy = 'long_call'  # Very close to lower channel
-            elif distance_to_lower <= conservative_threshold * 0.8:
-                strategy = 'call_spread'  # Moderately close
+            elif distance_to_lower <= conservative_threshold * 0.9:
+                strategy = 'call_spread'  # Moderately close (relaxed from 0.8)
             else:
-                return None  # Not close enough to trade
+                strategy = 'long_call'  # Still trade, just use simpler strategy
         elif distance_to_upper <= conservative_threshold:
             signal = 'short'
-            # More conservative strategy selection
+            # Strategy selection based on proximity
             if distance_to_upper <= conservative_threshold * 0.5:
                 strategy = 'long_put'  # Very close to upper channel
-            elif distance_to_upper <= conservative_threshold * 0.8:
-                strategy = 'put_spread'  # Moderately close
+            elif distance_to_upper <= conservative_threshold * 0.9:
+                strategy = 'put_spread'  # Moderately close (relaxed from 0.8)
             else:
-                return None  # Not close enough to trade
+                strategy = 'long_put'  # Still trade, just use simpler strategy
         else:
             return None
         
-        # More conservative options parameters
-        if signal == 'long':
-            strike = current_price * 0.95  # Further from current price for lower delta
-        else:
-            strike = current_price * 1.05  # Further from current price for lower delta
+        # ATM (At-The-Money) options only
+        # Round to nearest strike (NIFTY strikes are in multiples of 50)
+        strike_interval = 50  # NIFTY strike interval
+        strike = round(current_price / strike_interval) * strike_interval
         
-        # Longer expirations for more conservative trading
-        if tf_name == '1D':
-            expiration = '30d'  # Increased from 21d
-        elif tf_name == '4H':
-            expiration = '14d'  # Increased from 10d
-        elif tf_name == '1H':
-            expiration = '7d'   # Increased from 5d
-        else:  # 15M
-            expiration = '3d'   # Increased from 2d
+        # Use nearby expiries only (weekly/monthly)
+        # For NIFTY: weekly expiries are typically 0-7 days away
+        # We'll use the nearest available expiry from NFO instruments
+        # Default to 7 days if not found, but will be overridden by real expiry selection
+        expiration = '7d'  # Will be replaced by actual nearest expiry
         
         # Calculate conservative signal quality
         signal_quality = self._calculate_conservative_signal_quality(current_price, channel_levels, tf_name, current_date)
         
-        # Only trade if signal quality meets minimum threshold
-        if signal_quality < self.min_signal_quality:
+        # Lower timeframes (15M, 1H) have relaxed quality requirements for faster execution
+        # Upper timeframes (4H, 1D) still require higher quality
+        is_lower_tf = tf_name in ['15M', '1H']
+        min_quality = self.min_signal_quality if not is_lower_tf else max(50, self.min_signal_quality - 15)  # Lower TF: 15 points lower minimum
+        
+        # Only trade if signal quality meets threshold
+        if signal_quality < min_quality:
+            print(f"     ⚠️  Signal quality {signal_quality:.1f} < minimum {min_quality} ({'lower TF' if is_lower_tf else 'upper TF'} threshold)")
             return None
         
         return {
@@ -744,10 +783,14 @@ class OptionsEnhancedStrategy:
         timeframe_signals = {}
         signal_qualities = {}
         
+        # Debug: Show channel analysis
+        print(f"  📈 Channel Analysis (threshold={self.threshold*100:.1f}%):")
+        
         # Get channel levels for all timeframes
         for tf_name in self.timeframes:
             channel_levels = self.get_timeframe_channel_levels(tf_name, current_date)
             if channel_levels is None:
+                print(f"     {tf_name}: No channel data")
                 continue
                 
             upper, lower = channel_levels['upper'], channel_levels['lower']
@@ -756,49 +799,75 @@ class OptionsEnhancedStrategy:
             distance_to_upper = abs(current_price - upper) / upper
             distance_to_lower = abs(current_price - lower) / lower
             
-            # More conservative thresholds - trade less frequently
-            conservative_threshold = self.threshold * 1.0  # 100% of original threshold
+            # Use a more generous threshold for paper trading
+            conservative_threshold = self.threshold * 1.5  # 150% of original threshold (more generous)
             
-            # Determine signal based on proximity to channels (more conservative)
+            # Debug output
+            print(f"     {tf_name}: Lower={lower:.0f}, Upper={upper:.0f}, DistLow={distance_to_lower*100:.2f}%, DistUp={distance_to_upper*100:.2f}%")
+            
+            # Determine signal based on proximity to channels
             if distance_to_lower <= conservative_threshold:
                 timeframe_signals[tf_name] = 'long'
-                # Higher signal quality requirements for conservative trading
                 base_quality = 80
-                quality_variation = np.random.randint(-5, 6)  # ±5 points
+                quality_variation = np.random.randint(-5, 6)
                 signal_qualities[tf_name] = max(75, min(90, base_quality + quality_variation))
+                print(f"        → LONG signal (close to lower channel)")
             elif distance_to_upper <= conservative_threshold:
                 timeframe_signals[tf_name] = 'short'
-                # Higher signal quality requirements for conservative trading
                 base_quality = 80
-                quality_variation = np.random.randint(-5, 6)  # ±5 points
+                quality_variation = np.random.randint(-5, 6)
                 signal_qualities[tf_name] = max(75, min(90, base_quality + quality_variation))
+                print(f"        → SHORT signal (close to upper channel)")
             else:
                 timeframe_signals[tf_name] = None
                 signal_qualities[tf_name] = 0
         
-        # Count signals
-        long_signals = sum(1 for signal in timeframe_signals.values() if signal == 'long')
-        short_signals = sum(1 for signal in timeframe_signals.values() if signal == 'short')
+        # Count signals by timeframe type
+        lower_timeframes = ['15M', '1H']  # Fast signals - execute immediately
+        upper_timeframes = ['4H', '1D']   # Slow signals - bigger size
         
-        # More conservative confirmation logic - require more confirmations
-        min_confirmations = max(2, self.confirmations)  # At least 2 confirmations
+        long_lower = sum(1 for tf, signal in timeframe_signals.items() 
+                        if signal == 'long' and tf in lower_timeframes)
+        long_upper = sum(1 for tf, signal in timeframe_signals.items() 
+                        if signal == 'long' and tf in upper_timeframes)
+        short_lower = sum(1 for tf, signal in timeframe_signals.items() 
+                         if signal == 'short' and tf in lower_timeframes)
+        short_upper = sum(1 for tf, signal in timeframe_signals.items() 
+                         if signal == 'short' and tf in upper_timeframes)
         
-        if long_signals >= min_confirmations:
+        total_long = long_lower + long_upper
+        total_short = short_lower + short_upper
+        
+        # Dynamic confirmation logic:
+        # - Lower timeframe signals (15M, 1H) → execute immediately (1+ confirmation)
+        # - Upper timeframe signals (4H, 1D) → execute with larger size
+        # - More confirmations = larger position size
+        
+        if total_long > 0:
             signal_type = 'long'
             # Calculate average signal quality for long signals
             long_qualities = [q for tf, q in signal_qualities.items() 
-                            if timeframe_signals.get(tf) == 'long' and q >= self.min_signal_quality]
-            if len(long_qualities) < min_confirmations:
-                return None  # Not enough high-quality signals
+                            if timeframe_signals.get(tf) == 'long']
+            if not long_qualities:
+                return None
             signal_quality = np.mean(long_qualities)
-        elif short_signals >= min_confirmations:
+            
+            # Determine if this is a lower or upper timeframe signal
+            is_lower_tf_signal = long_lower > 0
+            confirmation_count = total_long
+            
+        elif total_short > 0:
             signal_type = 'short'
             # Calculate average signal quality for short signals
             short_qualities = [q for tf, q in signal_qualities.items() 
-                             if timeframe_signals.get(tf) == 'short' and q >= self.min_signal_quality]
-            if len(short_qualities) < min_confirmations:
-                return None  # Not enough high-quality signals
+                             if timeframe_signals.get(tf) == 'short']
+            if not short_qualities:
+                return None
             signal_quality = np.mean(short_qualities)
+            
+            # Determine if this is a lower or upper timeframe signal
+            is_lower_tf_signal = short_lower > 0
+            confirmation_count = total_short
         else:
             return None
         
@@ -806,14 +875,18 @@ class OptionsEnhancedStrategy:
         final_quality = signal_quality + np.random.randint(-2, 3)  # ±2 points
         final_quality = max(75, min(95, final_quality))  # Keep in high quality range
         
-        # Return conservative analysis
+        # Return analysis with dynamic confirmation info
         return {
             'signal_type': signal_type,
             'signal_quality': final_quality,
             'timeframe_signals': timeframe_signals,
             'signal_qualities': signal_qualities,
-            'long_count': long_signals,
-            'short_count': short_signals
+            'long_count': total_long,
+            'short_count': total_short,
+            'confirmation_count': confirmation_count,
+            'is_lower_tf_signal': is_lower_tf_signal,
+            'lower_tf_count': long_lower if signal_type == 'long' else short_lower,
+            'upper_tf_count': long_upper if signal_type == 'long' else short_upper
         }
     
     def execute_options_trade(self, current_price, current_date, options_analysis):
@@ -849,17 +922,135 @@ class OptionsEnhancedStrategy:
             
         # Get options analysis for the best timeframe
         channel_levels = self.get_timeframe_channel_levels(best_timeframe, current_date)
+        
+        # Debug: Show channel levels and distances
+        if channel_levels:
+            upper = channel_levels.get('upper')
+            lower = channel_levels.get('lower')
+            if upper and lower:
+                dist_to_upper = abs(current_price - upper) / upper
+                dist_to_lower = abs(current_price - lower) / lower
+                threshold = self.threshold * 1.2  # conservative_threshold
+                print(f"  📊 {best_timeframe} channel: Lower={lower:.2f}, Upper={upper:.2f}, Price={current_price:.2f}")
+                print(f"     Distance to lower: {dist_to_lower*100:.2f}% (threshold: {threshold*100:.2f}%)")
+                print(f"     Distance to upper: {dist_to_upper*100:.2f}% (threshold: {threshold*100:.2f}%)")
+        
         options_entry = self.analyze_options_entry(current_price, channel_levels, best_timeframe, current_date)
         
         if not options_entry:
+            print("  ⚠️  No options entry analysis returned (analyze_options_entry returned None)")
+            print(f"     Possible reasons: price not close enough to channel, or signal quality < {self.min_signal_quality}")
             return
+        
+        # Create OptionKey FIRST if using real options provider (needed for position sizing)
+        option_key = None
+        underlying_name = self.ticker
+        expiry_str = None  # Initialize for display
+        if self.options_provider:
+            from real_kite_options_provider import OptionKey
+            # Map ticker to NFO underlying name
+            if self.ticker.upper().startswith("NIFTY"):
+                underlying_name = "NIFTY"
+            elif self.ticker.upper().startswith("BANKNIFTY"):
+                underlying_name = "BANKNIFTY"
+            else:
+                underlying_name = self.ticker.upper().replace(" ", "")
             
-        # Calculate position size
-        position_size = self._calculate_options_position_size(options_entry, current_price)
+            # Try to find nearest available expiry from NFO instruments
+            expiry_str = None
+            option_type = 'CE' if signal_type == 'long' else 'PE'
+            
+            if hasattr(self.options_provider, 'nfo_instruments') and self.options_provider.nfo_instruments is not None:
+                import pandas as pd
+                nfo_df = self.options_provider.nfo_instruments
+                # Filter for this underlying and option type
+                matching = nfo_df[
+                    (nfo_df['name'] == underlying_name) &
+                    (nfo_df['instrument_type'] == option_type)
+                ]
+                
+                if not matching.empty:
+                    # Round strike to nearest available strike (NIFTY strikes are in multiples of 50)
+                    target_strike = options_entry['strike']
+                    available_strikes = sorted(matching['strike'].unique())
+                    if available_strikes:
+                        # Find nearest strike
+                        nearest_strike = min(available_strikes, key=lambda x: abs(x - target_strike))
+                        # Update options_entry with nearest strike
+                        options_entry['strike'] = nearest_strike
+                        
+                        # Filter by nearest strike
+                        matching = matching[matching['strike'] == nearest_strike]
+                        if not matching.empty:
+                            # Get expiries and find the NEAREST one (prioritize weekly expiries: 0-14 days)
+                            expiries = pd.to_datetime(matching['expiry']).dt.date
+                            current_date_only = current_date.date() if hasattr(current_date, 'date') else current_date
+                            
+                            # Find all future expiries
+                            future_expiries = sorted([e for e in expiries if e >= current_date_only])
+                            
+                            if future_expiries:
+                                # Prioritize nearby expiries (0-14 days) - weekly/monthly
+                                nearby_expiries = [e for e in future_expiries 
+                                                 if (e - current_date_only).days <= 14]
+                                
+                                if nearby_expiries:
+                                    # Use the nearest expiry (weekly)
+                                    expiry_str = nearby_expiries[0].strftime('%Y-%m-%d')
+                                    days_to_expiry = (nearby_expiries[0] - current_date_only).days
+                                    print(f"  📋 Found ATM contract: {underlying_name} {nearest_strike} {option_type} exp {expiry_str} ({days_to_expiry} days)")
+                                else:
+                                    # If no nearby expiry, skip trade (don't use far expiry)
+                                    print(f"  ⚠️  No nearby expiry (≤14 days) found for ATM strike. Skipping trade.")
+                                    return
+            
+            # Fallback: if no real expiry found, skip the trade (don't use estimated expiry)
+            if not expiry_str:
+                print(f"  ⚠️  No ATM option with nearby expiry found for {underlying_name}. Skipping trade.")
+                return
+            
+            option_key = OptionKey(
+                underlying=underlying_name,
+                expiry=expiry_str,
+                strike=options_entry['strike'],
+                option_type=option_type
+            )
+            
+        # Calculate position size (now with option_key if available)
+        expiry_display = expiry_str if expiry_str else 'estimated'
+        print(f"  🔍 Calculating position size for strike {options_entry['strike']}, expiry {expiry_display}...")
+        
+        # Get confirmation info from analysis
+        confirmation_count = options_analysis.get('confirmation_count', 1)
+        is_lower_tf_signal = options_analysis.get('is_lower_tf_signal', False)
+        upper_tf_count = options_analysis.get('upper_tf_count', 0)
+        
+        position_size = self._calculate_options_position_size(
+            options_entry, 
+            current_price, 
+            option_key=option_key, 
+            timestamp=current_date,
+            confirmation_count=confirmation_count,
+            is_lower_tf_signal=is_lower_tf_signal,
+            upper_tf_count=upper_tf_count
+        )
+        if position_size <= 0:
+            print("  ⚠️  Skipping trade: could not determine a valid position size (no real premium available).")
+            return
+        print(f"  ✅ Position size calculated: {position_size:.2f}")
         
         # Estimate entry premium
-        entry_premium = self._estimate_options_premium(current_price, options_entry['strike'], 
-                                                     options_entry['expiration'], options_entry['strategy'])
+        entry_premium = self._estimate_options_premium(
+            current_price, 
+            options_entry['strike'], 
+            options_entry['expiration'], 
+            options_entry['strategy'],
+            option_key=option_key,
+            timestamp=current_date
+        )
+        if entry_premium is None:
+            print("  Skipping trade: no real option premium available.")
+            return
         
         # Create position record
         position = {
@@ -874,6 +1065,7 @@ class OptionsEnhancedStrategy:
             'signal_quality': options_analysis['signal_quality'],
             'distance_to_boundary': best_distance,
             'entry_premium': entry_premium,
+            'option_key': option_key,  # Store option_key for later use
             'status': 'open'
         }
         
@@ -890,21 +1082,63 @@ class OptionsEnhancedStrategy:
         print(f"    Signal Quality: {options_analysis['signal_quality']}")
         print(f"    Entry Premium: ${entry_premium:.2f}")
     
-    def _calculate_options_position_size(self, options_entry, current_price):
+    def _calculate_options_position_size(self, options_entry, current_price, option_key=None, timestamp=None, confirmation_count=1, is_lower_tf_signal=False, upper_tf_count=0):
         """
-        Calculate conservative options position size based on risk management and signal quality
+        Calculate dynamic options position size based on:
+        - Number of confirmations (more confirmations = larger size)
+        - Timeframe type (upper timeframes = larger size)
+        - Risk management and signal quality
+        
+        Args:
+            confirmation_count: Number of timeframe confirmations
+            is_lower_tf_signal: True if signal from lower timeframes (15M, 1H)
+            upper_tf_count: Number of upper timeframe confirmations (4H, 1D)
         """
         # Get strategy type safely
         strategy_type = options_entry.get('strategy', 'long_call')
         signal_quality = options_entry.get('signal_quality', 70)
         
-        # Estimate premium for position sizing
-        estimated_premium = self._estimate_options_premium(current_price, options_entry['strike'], 
-                                                        options_entry['expiration'], strategy_type)
+        # Estimate premium for position sizing (with option_key if available for real prices)
+        estimated_premium = self._estimate_options_premium(
+            current_price,
+            options_entry["strike"],
+            options_entry["expiration"],
+            strategy_type,
+            option_key=option_key,
+            timestamp=timestamp
+        )
+        if estimated_premium is None or estimated_premium <= 0:
+            # As a final safeguard, do not open a trade with invalid premium
+            if self.options_provider:
+                print("  ⚠️  Warning: no real option premium available for position sizing. Size set to 0.")
+            else:
+                print("  Warning: estimated premium is invalid for position sizing. Size set to 0.")
+            return 0.0
         
-        # Base position size calculation - more conservative
+        # Base position size calculation
         max_risk_amount = self.initial_capital * self.max_options_risk
         base_position_size = max_risk_amount / estimated_premium
+        
+        # Dynamic size multiplier based on confirmations
+        # 1 confirmation = 0.5x base size
+        # 2 confirmations = 1.0x base size
+        # 3 confirmations = 1.5x base size
+        # 4 confirmations = 2.0x base size
+        confirmation_multiplier = 0.5 + (confirmation_count - 1) * 0.5
+        confirmation_multiplier = max(0.5, min(2.5, confirmation_multiplier))  # Cap at 2.5x
+        
+        # Upper timeframe multiplier (4H, 1D signals get bigger size)
+        if upper_tf_count > 0:
+            upper_tf_multiplier = 1.0 + (upper_tf_count * 0.3)  # +30% per upper TF confirmation
+            upper_tf_multiplier = min(2.0, upper_tf_multiplier)  # Cap at 2.0x
+        else:
+            upper_tf_multiplier = 1.0
+        
+        # Lower timeframe signals get smaller base size (faster, more frequent trades)
+        if is_lower_tf_signal:
+            lower_tf_multiplier = 0.7  # 70% of base for lower TF signals
+        else:
+            lower_tf_multiplier = 1.0
         
         # Conservative position scaling based on signal quality
         if self.position_scaling:
@@ -917,34 +1151,21 @@ class OptionsEnhancedStrategy:
         else:
             quality_multiplier = 1.0
         
-        # Volatility-based scaling - more conservative
-        if self.volatility_multiplier > 1.0:
-            # Get current volatility for the timeframe
-            current_date = datetime.now()  # Approximate current date
-            volatility = self._calculate_volatility('1H', current_date)  # Use 1H volatility
-            if volatility > 0.03:  # High volatility
-                volatility_multiplier = 1.1  # Reduced from 1.5 to 1.1
-            elif volatility > 0.02:  # Medium volatility
-                volatility_multiplier = 1.05  # Reduced from 1.2 to 1.05
-            else:  # Low volatility
-                volatility_multiplier = 1.0
-        else:
-            volatility_multiplier = 1.0
+        # Calculate final position size with all multipliers
+        final_position_size = base_position_size * confirmation_multiplier * upper_tf_multiplier * lower_tf_multiplier * quality_multiplier
         
-        # Strategy-specific adjustments - more conservative
-        if 'spread' in strategy_type:
-            strategy_multiplier = 1.2  # Spreads are safer, can be slightly larger
-        else:
-            strategy_multiplier = 0.9  # Long options are riskier, reduce size
+        # Round to reasonable precision
+        final_position_size = round(final_position_size, 2)
         
-        # Calculate final position size
-        final_position_size = base_position_size * quality_multiplier * volatility_multiplier * strategy_multiplier
+        print(f"     Position sizing: base={base_position_size:.2f}, confirmations={confirmation_count} ({confirmation_multiplier:.2f}x), "
+              f"upper_tf={upper_tf_count} ({upper_tf_multiplier:.2f}x), lower_tf={is_lower_tf_signal} ({lower_tf_multiplier:.2f}x), "
+              f"quality={signal_quality:.1f} ({quality_multiplier:.2f}x) → final={final_position_size:.2f}")
         
         # Check concurrent position limits
         current_open_positions = sum(1 for pos in self.options_positions if pos.get('status') == 'open')
         if current_open_positions >= self.max_concurrent_positions:
             # Reduce position size when at limit
-            final_position_size *= 0.5  # More aggressive reduction from 0.7 to 0.5
+            final_position_size *= 0.5
         
         # Check portfolio risk limits
         total_portfolio_risk = self._calculate_portfolio_risk()
@@ -952,29 +1173,46 @@ class OptionsEnhancedStrategy:
             # Reduce position size if portfolio risk is too high
             final_position_size *= 0.6
         
-        # Round to reasonable contract sizes with more conservative limits
+        # Round to reasonable contract sizes
         if final_position_size < 1:
             final_position_size = 1
-        elif final_position_size > 100:  # Reduced from 200 to 100
+        elif final_position_size > 100:
             final_position_size = 100
             
         return round(final_position_size, 2)
     
-    def _estimate_options_premium(self, current_price, strike_price, expiration_days, strategy_type='long_call', implied_volatility=0.3):
+    def _estimate_options_premium(self, current_price, strike_price, expiration_days, strategy_type='long_call', implied_volatility=0.3, option_key=None, timestamp=None):
         """
-        Estimate options premium using simplified Black-Scholes approximation
+        Estimate options premium.
+        
+        Priority:
+        1. Use real prices from options_provider when available
+        2. Fall back to the internal synthetic model when real data is missing
         """
+        # 1) Try real market data if an options provider is configured
+        if self.options_provider and option_key:
+            real_premium = self.options_provider.estimate_premium(
+                option_key=option_key,
+                underlying_price=current_price,
+                timestamp=timestamp,
+                volatility=implied_volatility,
+                days_to_expiry=expiration_days if isinstance(expiration_days, int) else 7,
+            )
+            if real_premium is not None:
+                return real_premium
+        
+        # 2) Synthetic fallback model (original behaviour)
         # Ensure all inputs are scalars
-        if hasattr(current_price, 'item'):
+        if hasattr(current_price, "item"):
             current_price = current_price.item()
-        if hasattr(strike_price, 'item'):
+        if hasattr(strike_price, "item"):
             strike_price = strike_price.item()
-        if hasattr(expiration_days, 'item'):
+        if hasattr(expiration_days, "item"):
             expiration_days = expiration_days.item()
         
         # Parse expiration days from string format
         if isinstance(expiration_days, str):
-            if expiration_days.endswith('d'):
+            if expiration_days.endswith("d"):
                 expiration_days = int(expiration_days[:-1])
             else:
                 expiration_days = 30  # Default to 30 days
@@ -983,23 +1221,23 @@ class OptionsEnhancedStrategy:
         moneyness = current_price / strike_price
         
         # Base premium calculation
-        if strategy_type == 'long_call':
+        if strategy_type == "long_call":
             if moneyness > 1.05:  # Deep in-the-money
                 base_premium = current_price * 0.08
             elif moneyness > 1.0:  # In-the-money
                 base_premium = current_price * 0.06
             else:  # Out-of-the-money
                 base_premium = current_price * 0.04
-        elif strategy_type == 'long_put':
+        elif strategy_type == "long_put":
             if moneyness < 0.95:  # Deep in-the-money
                 base_premium = current_price * 0.08
             elif moneyness < 1.0:  # In-the-money
                 base_premium = current_price * 0.06
             else:  # Out-of-the-money
                 base_premium = current_price * 0.04
-        elif strategy_type in ['call_spread', 'put_spread']:
+        elif strategy_type in ["call_spread", "put_spread"]:
             base_premium = current_price * 0.03  # Spreads are cheaper
-        elif strategy_type in ['call_spread_wide', 'put_spread_wide']:
+        elif strategy_type in ["call_spread_wide", "put_spread_wide"]:
             base_premium = current_price * 0.02  # Wide spreads are cheapest
         else:
             base_premium = current_price * 0.05  # Default
@@ -1018,80 +1256,46 @@ class OptionsEnhancedStrategy:
         
         return final_premium
     
-    def _simulate_options_price_movement(self, entry_premium, current_price, strike_price, expiration_days, 
-                                       strategy_type='long_call', days_held=0):
+    def _simulate_options_price_movement(
+        self,
+        entry_premium,
+        current_price,
+        strike_price,
+        expiration_days,
+        strategy_type='long_call',
+        days_held=0,
+        option_key=None,
+        timestamp=None,
+    ):
         """
-        Simulate realistic options price movement for backtesting - includes losses
+        Get current option premium during backtesting.
+        
+        When an options_provider is present this uses **only real market data**.
+        If no real data is available it simply returns the existing premium
+        (no synthetic simulation).
         """
-        # Ensure all inputs are scalars
-        if hasattr(entry_premium, 'item'):
-            entry_premium = entry_premium.item()
-        if hasattr(current_price, 'item'):
-            current_price = current_price.item()
-        if hasattr(strike_price, 'item'):
-            strike_price = strike_price.item()
-        if hasattr(expiration_days, 'item'):
-            expiration_days = expiration_days.item()
-        if hasattr(days_held, 'item'):
-            days_held = days_held.item()
+        if self.options_provider and option_key and timestamp:
+            real_premium = self.options_provider.estimate_premium(
+                option_key=option_key,
+                underlying_price=current_price,
+                timestamp=timestamp,
+                days_to_expiry=expiration_days - days_held if isinstance(expiration_days, int) else 7,
+            )
+            if real_premium is not None:
+                return real_premium
         
-        # Parse expiration days from string format
-        if isinstance(expiration_days, str):
-            if expiration_days.endswith('d'):
-                expiration_days = int(expiration_days[:-1])
-            else:
-                expiration_days = 30
-        
-        # Calculate time decay (more aggressive)
-        time_remaining = max(0, expiration_days - days_held)
-        time_decay_factor = max(0.05, time_remaining / expiration_days)  # More aggressive decay
-        
-        # Calculate moneyness
-        moneyness = current_price / strike_price
-        
-        # Base price movement based on strategy (more realistic)
-        if strategy_type == 'long_call':
-            if moneyness > 1.0:  # In-the-money
-                price_change = (current_price - strike_price) * 0.6  # Reduced delta effect
-            else:  # Out-of-the-money
-                price_change = current_price * 0.015  # Reduced gamma effect
-        elif strategy_type == 'long_put':
-            if moneyness < 1.0:  # In-the-money
-                price_change = (strike_price - current_price) * 0.6  # Reduced delta effect
-            else:  # Out-of-the-money
-                price_change = current_price * 0.015  # Reduced gamma effect
-        elif strategy_type in ['call_spread', 'put_spread']:
-            price_change = current_price * 0.008  # Reduced risk
-        elif strategy_type in ['call_spread_wide', 'put_spread_wide']:
-            price_change = current_price * 0.004  # Minimal risk
-        else:
-            price_change = current_price * 0.008  # Default
-        
-        # Apply time decay
-        time_adjusted_change = price_change * time_decay_factor
-        
-        # Add market volatility and direction (can cause losses)
-        volatility_factor = np.random.normal(1, 0.3)  # Increased volatility (30%)
-        
-        # Market direction bias (can cause options to lose value)
-        market_direction = np.random.choice([-1, 1], p=[0.4, 0.6])  # 40% chance of adverse move
-        
-        # Calculate final change with market direction
-        final_change = time_adjusted_change * volatility_factor * market_direction
-        
-        # Calculate new premium
-        new_premium = entry_premium + final_change
-        
-        # Ensure premium doesn't go too low (but can go lower than before)
-        new_premium = max(new_premium, entry_premium * 0.05)  # Can lose up to 95% of value
-        
-        return new_premium
+        # No real data – keep last known premium
+        return entry_premium
     
     def manage_options_positions(self, current_price, current_date):
         """
         Manage open options positions - check for take-profit, stop-loss, and expiration
         """
         positions_to_close = []
+        open_positions = [pos for pos in self.options_positions if pos.get('status') == 'open']
+        
+        if len(open_positions) > 0:
+            print(f"  🔍 Managing {len(open_positions)} open position(s)...")
         
         for i, position in enumerate(self.options_positions):
             if position.get('status') == 'closed':
@@ -1122,32 +1326,59 @@ class OptionsEnhancedStrategy:
                 continue
             
             # Simulate current options price
+            entry_premium = position.get('entry_premium', 10)
             current_premium = self._simulate_options_price_movement(
-                position.get('entry_premium', 10),  # Default premium if not set
+                entry_premium,
                 current_price,
                 position['strike'],
                 expiration_days,
                 position['options_strategy'],
-                days_held
+                days_held,
+                option_key=position.get('option_key'),  # Pass stored option_key
+                timestamp=current_date  # Pass current timestamp for backtest
             )
             
+            # If no real premium available, estimate based on underlying price movement
+            if current_premium == entry_premium and self.options_provider:
+                # Estimate premium change based on underlying price change
+                entry_price = position.get('entry_price', current_price)
+                price_change_pct = (current_price - entry_price) / entry_price
+                
+                # Rough estimate: option premium changes more than underlying (delta effect)
+                # For ATM options, delta ~0.5, but we'll use a multiplier for simplicity
+                option_delta_estimate = 0.6  # Conservative estimate
+                premium_change_pct = price_change_pct * option_delta_estimate * 2  # 2x leverage effect
+                
+                # Apply time decay (theta) - lose ~1% per day for short-dated options
+                time_decay_pct = days_held * 0.01
+                premium_change_pct -= time_decay_pct
+                
+                current_premium = entry_premium * (1 + premium_change_pct)
+                current_premium = max(0.01, current_premium)  # Ensure non-negative
+            
             # Calculate P&L
-            entry_premium = position.get('entry_premium', 10)
-            pnl_pct = (current_premium - entry_premium) / entry_premium
+            pnl_pct = (current_premium - entry_premium) / entry_premium if entry_premium > 0 else 0
+            
+            # Debug output for position management
+            if len(open_positions) > 0:  # Only print if there are open positions
+                print(f"  📊 Position {i+1}: Entry={entry_premium:.2f}, Current={current_premium:.2f}, P&L={pnl_pct*100:.2f}%")
             
             # Check take profit
             if pnl_pct >= self.take_profit:
+                print(f"  ✅ Take profit hit: {pnl_pct*100:.2f}% >= {self.take_profit*100:.0f}%")
                 positions_to_close.append((i, 'take_profit'))
                 continue
             
             # Check stop loss
             if pnl_pct <= -self.stop_loss:
+                print(f"  🛑 Stop loss hit: {pnl_pct*100:.2f}% <= -{self.stop_loss*100:.0f}%")
                 positions_to_close.append((i, 'stop_loss'))
                 continue
             
             # Check dynamic stop loss
             dynamic_stop = self._calculate_dynamic_stop_loss(position, days_held, current_price)
             if pnl_pct <= -dynamic_stop:
+                print(f"  🛑 Dynamic stop loss hit: {pnl_pct*100:.2f}% <= -{dynamic_stop*100:.2f}%")
                 positions_to_close.append((i, 'dynamic_stop_loss'))
                 continue
         
@@ -1396,7 +1627,7 @@ class OptionsEnhancedStrategy:
         
         if total_trades > 0:
             self.options_metrics['options_win_rate'] = winning_trades / total_trades
-            self.options_metrics['options_roi'] = self.options_metrics['total_options_pnl'] / 10000  # Starting capital
+            self.options_metrics['options_roi'] = self.options_metrics['total_options_pnl'] / self.initial_capital
         else:
             self.options_metrics['options_win_rate'] = 0.0
             self.options_metrics['options_roi'] = 0.0
@@ -1404,7 +1635,7 @@ class OptionsEnhancedStrategy:
         # Calculate capital efficiency
         if self.options_metrics['total_options_pnl'] != 0:
             # Simulate stock strategy performance for comparison
-            stock_capital_required = 10000  # Fixed capital for stock strategy
+            stock_capital_required = self.initial_capital
             options_capital_required = abs(self.options_metrics['total_options_pnl']) / 0.05  # Assuming 5% return on capital
             
             if options_capital_required > 0:
@@ -1416,7 +1647,7 @@ class OptionsEnhancedStrategy:
         
         # Calculate maximum drawdown
         if self.portfolio_history:
-            peak_value = 10000
+            peak_value = self.initial_capital
             max_drawdown = 0
             
             for record in self.portfolio_history:
@@ -1427,6 +1658,8 @@ class OptionsEnhancedStrategy:
                     max_drawdown = max(max_drawdown, drawdown)
             
             self.options_metrics['max_options_drawdown'] = max_drawdown
+        else:
+            self.options_metrics['max_options_drawdown'] = 0.0
         
         return {
             'total_options_trades': total_trades,
@@ -1438,7 +1671,7 @@ class OptionsEnhancedStrategy:
             'max_options_drawdown': self.options_metrics['max_options_drawdown'],
             'capital_efficiency_ratio': self.options_metrics['capital_efficiency_ratio'],
             'final_portfolio_value': self.portfolio_value,
-            'portfolio_return': (self.portfolio_value - 10000) / 10000
+            'portfolio_return': (self.portfolio_value - self.initial_capital) / self.initial_capital
         }
     
     def print_options_results(self):

@@ -34,7 +34,8 @@ class AggressiveOptionsStrategy:
     """
     
     def __init__(self, ticker, threshold=0.005, take_profit=0.06, stop_loss=0.04, 
-                 confirmations=1, options_strategy='ultra_aggressive', max_options_risk=0.15):
+                 confirmations=1, options_strategy='ultra_aggressive', max_options_risk=0.15,
+                 initial_capital=10000.0):
         """
         Initialize the AGGRESSIVE Options Strategy with maximum trading parameters.
         
@@ -60,7 +61,7 @@ class AggressiveOptionsStrategy:
         # ULTRA-AGGRESSIVE: Micro-timeframe configuration for maximum opportunities
         self.timeframes = {
             '5M': {'period': '5d', 'interval': '5m', 'window': 20},    # NEW: 5-minute for scalping
-            '15M': {'period': '2w', 'interval': '15m', 'window': 25},  # Enhanced 15M
+            '15M': {'period': '1mo', 'interval': '15m', 'window': 25}, # Enhanced 15M (valid yfinance period)
             '1H': {'period': '1mo', 'interval': '1h', 'window': 30},   # Shortened 1H
             '4H': {'period': '3mo', 'interval': '4h', 'window': 35},   # Shortened 4H
         }
@@ -75,7 +76,7 @@ class AggressiveOptionsStrategy:
         
         # Performance tracking
         self.trades = []
-        self.initial_capital = 10000.0
+        self.initial_capital = initial_capital
         self.portfolio_value = self.initial_capital
         self.portfolio_history = []
         
@@ -476,6 +477,12 @@ class AggressiveOptionsStrategy:
                             interval=config['interval'],
                             progress=False
                         )
+                        # Normalize multi-index columns (yfinance now returns Price/Ticker MultiIndex)
+                        if isinstance(data.columns, pd.MultiIndex):
+                            if 'Ticker' in data.columns.names:
+                                data = data.xs(ticker, level='Ticker', axis=1)
+                            else:
+                                data.columns = data.columns.droplevel(-1)
                         
                         if not data.empty:
                             break
